@@ -50,7 +50,7 @@ usage() {
     echo "  -r, --run                Run mode"
     echo "  -a, --analysis           Analysis mode"
     echo "  -f, --file STDIN         Input STDIN/display name to check"
-    echo "  -s, --samples FILE       Metadata CSV file used for VCF sample-name checks"
+    echo "  -s, --samples FILE       Metadata CSV required only for VCF files containing samples"
     echo "  -h, --help               Show this help message and exit"
     echo
     echo "Environment:"
@@ -346,8 +346,35 @@ vcf_prefix_for_validator() {
 
 vcf_sample_check() {
     local allowed_tmp
-    local bcftools_output
+    local vcf_samples
+    local comparison_output
     local rc
+
+    # Extract sample names first. Keep diagnostics out of the sample list.
+    vcf_samples=$(bcftools query -l - 2>/dev/null)
+    rc=$?
+
+    if (( rc != 0 )); then
+        print_status "ERROR" "Could not extract sample names from VCF stream with bcftools."
+        return 0
+    fi
+
+    # Sites-only VCF files are valid and do not require sample metadata.
+    if [[ -z "$vcf_samples" ]]; then
+        print_status "OK" "VCF contains no samples; metadata sample-name check skipped."
+        return 0
+    fi
+
+    # Only require the metadata CSV when the VCF contains samples.
+    if [[ -z "$samples" ]]; then
+        print_status "FAIL" "Sample metadata CSV (-s) was not provided to the QC script."
+        return 0
+    fi
+
+    if [[ ! -f "$samples" ]]; then
+        print_status "FAIL" "Sample metadata CSV '$samples' was not found."
+        return 0
+    fi
 
     allowed_tmp=$(mktemp) || {
         print_status "FAIL" "Could not create temporary file for metadata sample names."
@@ -377,55 +404,54 @@ vcf_sample_check() {
         return 0
     fi
 
-    bcftools_output=$(
-        bcftools query -l 2>&1 \
-            | awk -v allowed_file="$allowed_tmp" '
-                BEGIN {
-                    while ((getline s < allowed_file) > 0) {
-                        allowed[s] = 1
+    comparison_output=$(
+        awk -v allowed_file="$allowed_tmp" '
+            BEGIN {
+                while ((getline s < allowed_file) > 0) {
+                    allowed[s] = 1
+                }
+                close(allowed_file)
+            }
+
+            {
+                if ($0 != "" && !($0 in allowed)) {
+                    missing[$0] = 1
+                }
+            }
+
+            END {
+                count = 0
+                list = ""
+
+                for (s in missing) {
+                    count++
+                    if (count <= 20) {
+                        list = list (list == "" ? "" : ",") s
                     }
-                    close(allowed_file)
                 }
 
-                {
-                    if ($0 != "" && !($0 in allowed)) {
-                        missing[$0] = 1
-                    }
-                }
-
-                END {
-                    count = 0
-                    list = ""
-
-                    for (s in missing) {
-                        count++
-                        if (count <= 20) {
-                            list = list (list == "" ? "" : ",") s
-                        }
-                    }
-
-                    if (count > 0) {
-                        if (count > 20) {
-                            print "ERROR\tSamples present in VCF but missing from registered metadata: " list ", ... (" count " total missing samples)."
-                        } else {
-                            print "ERROR\tSamples present in VCF but missing from registered metadata: " list "."
-                        }
+                if (count > 0) {
+                    if (count > 20) {
+                        print "ERROR\tSamples present in VCF but missing from registered metadata: " list ", ... (" count " total missing samples)."
                     } else {
-                        print "OK\tAll VCF samples are present in registered metadata."
+                        print "ERROR\tSamples present in VCF but missing from registered metadata: " list "."
                     }
+                } else {
+                    print "OK\tAll VCF samples are present in registered metadata."
                 }
-            '
+            }
+        ' <<< "$vcf_samples"
     )
     rc=$?
 
     rm -f "$allowed_tmp"
 
     if (( rc != 0 )); then
-        print_status "ERROR" "Could not extract sample names from VCF stream with bcftools."
+        print_status "FAIL" "Could not compare VCF sample names with registered metadata."
         return 0
     fi
 
-    printf '%s\n' "$bcftools_output"
+    printf '%s\n' "$comparison_output"
     return 0
 }
 
@@ -488,18 +514,6 @@ check_vcf_stdin() {
         return $?
     fi
 
-    if [[ -z "$samples" ]]; then
-        fail "Sample metadata CSV (-s) was not provided to the QC script."
-        end_file
-        return $?
-    fi
-
-    if [[ ! -f "$samples" ]]; then
-        fail "Sample metadata CSV '$samples' was not found."
-        end_file
-        return $?
-    fi
-
     if ! command -v bcftools >/dev/null 2>&1; then
         fail "bcftools not found; VCF sample names cannot be checked."
         end_file
@@ -545,7 +559,7 @@ bam_samtools_check() {
 
     check_output=$(
         samtools view -h - 2>&1 \
-            | awk -v mode="$mode" -v max_records="$BAM_RECORDS" '
+            | awk -v max_records="$BAM_RECORDS" '
                 function has_flag(flag, bit) {
                     return int(flag / bit) % 2
                 }
@@ -614,14 +628,9 @@ bam_samtools_check() {
                         print "OK\tBAM header contains @SQ reference sequence entries."
                     }
 
+                    # Alignment status does not restrict RUN or ANALYSIS submission.
                     if (primary_mapped_seen) {
                         print "OK\tBAM appears to contain primary mapped alignments in the first " records_seen " inspected records."
-
-                        if (mode == "run") {
-                            print "ERROR\tThis BAM appears to be ALIGNED; please upload this file as an ANALYSIS, not a RUN."
-                        } else {
-                            print "OK\tAligned BAM uploaded as ANALYSIS."
-                        }
 
                         if (so == "coordinate") {
                             print "OK\tAligned BAM header reports coordinate sorting."
@@ -630,12 +639,6 @@ bam_samtools_check() {
                         }
                     } else {
                         print "OK\tNo primary mapped alignments detected in the first " records_seen " inspected records."
-
-                        if (mode == "run") {
-                            print "OK\tUnaligned BAM uploaded as RUN."
-                        } else {
-                            print "ERROR\tThis BAM appears to be UNALIGNED; please upload this file as a RUN, not an ANALYSIS."
-                        }
                     }
                 }
             '
