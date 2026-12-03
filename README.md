@@ -1,113 +1,173 @@
-# Multi‑format File Integrity Checker
+# Multi-format File Integrity Checker
 
-This Bash script provides lightweight and rapid integrity checks for common next-generation sequencing (NGS) data files, enabling early detection of problematic or corrupted files prior to downstream bioinformatics analysis.
+`ingestionQC_stdin.sh` is a Bash script that performs lightweight integrity, format and submission compliance checks on genomic data files during EGA ingestion. It processes files directly from standard input (STDIN), without creating a complete intermediate copy of the input file.
 
 ## Purpose
 
-- Quickly identify corrupt or improperly formatted genomic data files.
-- Ensure basic file format compliance, reducing the risk of pipeline failure.
+- Identify unreadable, corrupted or incorrectly formatted genomic data files early in the ingestion process.
+- Check compliance with EGA-specific submission requirements.
+- Verify consistency between VCF sample identifiers and registered sample metadata.
+- Reduce the risk of downstream processing failures and provide actionable feedback to submitters and developers.
 
 ## How it works
 
-1. Detects file type from the extension.
-2. Runs a lightweight check tailored to that format:
-
-   * **FASTQ** → inspect first 40 000 lines → `fastQValidator`
-   * **BAM** → header sanity check + EOF signature
-   * **CRAM** → header sanity check + MD5 presence
-   * **VCF/BCF** → Checks file structure. Header format and compliance of VCF 4.x specification via VCFX_validator 
-  
-Each file produces a single summary line of output.
+1. Receives the file content through STDIN, together with the file extension and submission mode (RUN or ANALYSIS).
+2. Decompresses FASTQ or VCF input when required.
+3. Performs format-specific validation:
+   - **FASTQ:** Format validation using `fastQValidator`.
+   - **BAM:** Header, alignment status, coordinate sorting (when aligned) and human reference detection.
+   - **CRAM:** Header, reference MD5 tags, alignment status, coordinate sorting and human reference detection.
+   - **VCF:** Format validation and sample metadata comparison.
+4. Uses `tee -p` to run independent checks in parallel for BAM, CRAM and VCF.
+5. Collects the results and returns one final status line per file.
 
 ## Supported file types
 
-### 1. FASTQ (`.fastq`, `.fastq.gz`, `.fq`, `.fq.gz`)
+### 1. FASTQ (`.fastq`, `.fq`, `.fastq.gz`, `.fq.gz`, `.fastq.bz2`, `.fq.bz2`)
 
-- Extracts the first **40,000 lines**.
-- Performs validation using `fastQValidator` to detect critical formatting errors.
-- Output:
-  - `[OK]` if validator passes
-  - `[ERROR]` if validator detects problems
-  - `[WARNING]` if `fastQValidator` is missing (check skipped)
+- Must be submitted as a **RUN**.
+- Decompresses the input stream when necessary and checks for empty input.
+- Passes the stream to `fastQValidator` to detect formatting errors, with sequence identifier checking disabled (`--disableSeqIDCheck`).
+- No explicit record limit is applied to FASTQ validation by the script.
 
-### 2. BAM (`.bam`, `.bam.gz`)
+### 2. BAM (`.bam`)
 
-- Inspects the first **500 header lines** using `samtools` to confirm presence of essential tags (`@HD` and/or `@SQ`).
-- Verifies presence of the BAM-specific EOF marker (`42430200`) within the last 32 KB, ensuring the file isn't truncated.
-- Checks if file is sorted by corrdinates
-- Checks if file is human with refgenDetector 
-- Output:
-  - `[OK]` if all checks are okay
-  - `[ERROR]` collected error messages of all checks performed
-  - `[WARNING]` if any tools are missing
+- Can be submitted as either a **RUN** or an **ANALYSIS**, irrespective of alignment status.
+- Uses `samtools` to check header readability and the presence of `@SQ` reference sequence entries.
+- Inspects up to **100,000,000 alignment records** by default to detect primary mapped alignments. Records flagged as unmapped (`0x4`), secondary (`0x100`) or supplementary (`0x800`) are excluded from this detection.
+- Requires `SO:coordinate` in the header if primary mapped alignments are detected. Otherwise, the sorting check is bypassed.
+- Uses `refgenDetector` to require identification of the species as *Homo sapiens*. Identification of a specific reference genome assembly is not mandatory.
 
-### 3. CRAM (`.cram`, `.cram.gz`)
+### 3. CRAM (`.cram`)
 
-- Checks the first **500 header lines** using `samtools` for essential header tags (`@HD` and/or `@SQ`).
-- Verifies presence of reference **MD5 checksum (M5)** tags in the header.
-- Checks if file is sorted by corrdinates
-- Checks if file is human with refgenDetector 
-- Output:
-  - `[OK]` if all checks are okay
-  - `[ERROR]` collected error messages of all checks performed
-  - `[WARNING]` if any tools are missing
+- Must be submitted as an **ANALYSIS**.
+- Uses `samtools` to check header readability and the presence of `@SQ` reference sequence entries.
+- Requires a reference MD5 (`M5`) tag on every `@SQ` entry.
+- Inspects up to **100,000,000 alignment records** by default and requires at least one primary mapped alignment to be detected.
+- Requires `SO:coordinate` in the header for aligned CRAM files.
+- Uses `refgenDetector` to require identification of the species as *Homo sapiens*.
 
-### 4. VCF/BCF (`.vcf`, `.vcf.gz`, `.bcf`, `.bcf.gz`, `.vcf.bz2`, `.bcf.bz2`)
+### 4. VCF (`.vcf`, `.vcf.gz`, `.vcf.bz2`)
 
-- Verifies compliance to VCF 4.x specifications and sortendess by VCFX_validator
-- Rapidly identifies fatal syntax, format, or specification errors.
-- Output:
-  - `[OK]` if VCFX_validator runs without errors
-  - `[ERROR]` VCFX_validator error message
-  - `[WARNING]` if tool is missing
+- Must be submitted as an **ANALYSIS**.
+- Uses `VCFX_validator` to check the VCF header and up to the first **1,000,000 variant records** by default for format and specification compliance.
+- Extracts sample identifiers from the VCF header using `bcftools query -l`.
+- If the VCF contains samples, checks that every sample identifier is present in the metadata CSV supplied with `-s`.
+- Reads allowed sample identifiers from the first three columns of the CSV, excluding the header row.
+- Reports up to 20 unmatched sample identifiers and, if there are more, the total number of unmatched identifiers.
+- VCF files containing no samples (sites-only VCFs) are valid and bypass the sample metadata comparison. Format validation still applies.
 
 ## Dependencies
 
-| Tool                                                          | Purpose                |
-| ------------------------------------------------------------- | ---------------------- |
-| **bash** ≥4                                                   | scripting language     |
-| GNU **coreutils** (`mktemp`,`head`, `tail`, `grep`, `xxd`, `awk`, `sed`, `cut`, `tr`, `xargs`, `gunzip`, `zcat`, `bzcat`)             | basic ops              |
-| [`fastQValidator`](https://github.com/statgen/fastqvalidator) | FASTQ validation       |
-| [`samtools`](https://www.htslib.org/)                         | BAM/CRAM header checks |
-| [`refgenDetector`](https://github.com/EGA-archive/refgenDetector) | human check|
-| [`VCFX_validator`](https://ieeta-pt.github.io/VCFX/installation/) | VCF/BCF validation |
+| Tool | Purpose |
+| --- | --- |
+| Bash >= 4 | Script execution, arrays and process substitution |
+| GNU coreutils and standard command-line utilities (`cat`, `tee`, `awk`, `grep`, `sed`, `sort`, `mktemp`, `head`, `paste`, `tr`, `xargs`, `gunzip`, `bunzip2`) | Stream processing, decompression and message handling |
+| [`fastQValidator`](https://github.com/statgen/fastqvalidator) | FASTQ validation |
+| [`samtools`](https://www.htslib.org/) | BAM/CRAM header and alignment inspection |
+| [`refgenDetector`](https://github.com/EGA-archive/refgenDetector) | Species and reference genome identification |
+| [`bcftools`](https://www.htslib.org/) | Extraction of VCF sample identifiers |
+| [`VCFX_validator`](https://ieeta-pt.github.io/VCFX/installation/) | VCF format validation |
 
-
-Ensure each tool is on your `$PATH`.
+Ensure the tools required for the input format are available on your `$PATH`. Use Bash and GNU-compatible `tee -p`.
 
 ## Usage
 
+Make the script executable:
+
 ```bash
-chmod +x integrity_checker.sh
-./integrity_checker.sh file1.fastq.gz file2.bam file3.vcf.gz
+chmod +x ingestionQC_stdin.sh
 ```
 
-The script auto‑detects the format and prints status messages for each file.
+### Command-line options
+
+| Option | Description |
+| --- | --- |
+| `-r`, `--run` | RUN submission mode |
+| `-a`, `--analysis` | ANALYSIS submission mode |
+| `-e`, `--extension EXT` | Required file extension, without the leading dot (e.g. `bam` or `vcf.gz`) |
+| `-f`, `--file NAME` | Display name used in the output (default: `STDIN`) |
+| `-s`, `--samples FILE` | Metadata CSV; required only for VCF files containing samples |
+| `-h`, `--help` | Display usage information |
+
+Select one submission mode and provide the file content through STDIN. The `-f` argument is a display name, not the input file path.
+
+### Example commands
+
+```bash
+# FASTQ
+cat sample.fastq.gz | ./ingestionQC_stdin.sh -r -e fastq.gz -f sample.fastq.gz
+
+# BAM (either mode is accepted)
+cat sample.bam | ./ingestionQC_stdin.sh -a -e bam -f sample.bam
+
+# CRAM
+cat sample.cram | ./ingestionQC_stdin.sh -a -e cram -f sample.cram
+
+# VCF containing samples
+cat variants.vcf.gz | ./ingestionQC_stdin.sh -a -e vcf.gz -f variants.vcf.gz -s samples.csv
+
+# Sites-only VCF
+cat sites.vcf.gz | ./ingestionQC_stdin.sh -a -e vcf.gz -f sites.vcf.gz
+```
+
+### Configurable record limits
+
+| Environment variable | Default | Description |
+| --- | ---: | --- |
+| `BAM_RECORDS` | 100,000,000 | Maximum BAM alignment records inspected by the `samtools`/AWK branch |
+| `CRAM_RECORDS` | 100,000,000 | Maximum CRAM alignment records inspected by the `samtools`/AWK branch |
+| `VCF_RECORDS` | 1,000,000 | Maximum variant records passed to `VCFX_validator`, in addition to the VCF header |
+
+For example, to validate the first 50,000 VCF variant records:
+
+```bash
+cat variants.vcf.gz | VCF_RECORDS=50000 ./ingestionQC_stdin.sh \
+    -a -e vcf.gz -f variants.vcf.gz -s samples.csv
+```
+
+**Note:** These are the actual defaults in the current script. Its help text incorrectly lists 100,000 for all three variables.
 
 ### Sample output
 
 ```text
-[OK] FASTQ file1.fastq.gz - validator passed on first 40000 lines
-[OK] BAM file2.bam - header OK; EOF magic present
-[OK] VCF/BCF file3.vcf.gz - bcftools parsed header + first 10000 records
+[OK] FASTQ sample.fastq.gz - file OK
+[OK] BAM sample.bam - file OK
+[FAIL] BAM sample.bam - refgenDetector not found.
+[ERROR] VCF variants.vcf.gz - Samples present in VCF but missing from registered metadata: S01.
 ```
 
 ## Exit status and log messaging
 
-| Status       | Description                                                             |
-| ------------ | ----------------------------------------------------------------------- |
-| `[OK]`       | File passed all checks.                                                 |
-| `[WARNING]`  | Recommended software not available.                                     |
-| `[ERROR]`    | Fatal issue; Errors are collected and printed separated by ; (one line).|
+| Status | Description | Exit code |
+| --- | --- | ---: |
+| `[OK]` | No errors or failures reported by the implemented checks. | 0 |
+| `[FAIL]` | A check could not be completed, e.g. because a dependency or required metadata is missing, or the extension is unsupported. | 0 |
+| `[ERROR]` | A validation or submission requirement failed. | 1 |
 
-A pass indicates that the *sampled portion* is valid; it does **not** guarantee that the entire file is error‑free.
+The script determines the final status using the following priority: **ERROR > FAIL > OK**. Messages of the highest reported severity are combined into one line, separated by semicolons. For BAM files, certain `samtools`/header errors take precedence over other branch results to suppress potentially cascading errors.
 
-##  Limitations
+The ingestion service must read the status token as well as the exit code, since both `[OK]` and `[FAIL]` return exit code `0`. CLI usage errors and the help command return exit code `1`.
 
-* Only partial validation for speed, deep‑file corruption may go unnoticed.
-* Default thresholds can be adjusted in the script.
-* For VCF/BCF the only limitations of this script are those inherent to the `vcfx_validator` tool.
-* Validates only selected sections of the file:
-  ```text
-   *40k FASTQ lines
-   *500 BAM/CRAM header lines
+### Expected ingestion workflow
+
+The following actions are handled by the ingestion service, not by the QC script itself:
+
+| Status | Ingestion service action | Submitter Portal |
+| --- | --- | --- |
+| `[OK]` | Continue ingestion. | Eventually marked as Ingested after successful ingestion. |
+| `[FAIL]` | Send the failure message to the development team via RabbitMQ. | Remains in Files in Progress. |
+| `[ERROR]` | Display the reported validation error messages to the submitter. | Remains in Files in Progress with error details. |
+
+## Limitations
+
+- The script is designed for ingestion-time validation, not exhaustive scientific QC or full-file integrity verification.
+- Dedicated EOF-marker and BGZF block/CRC checks are not performed. Corruption or truncation outside the inspected portion may go undetected.
+- BAM/CRAM coordinate sorting is assessed using the header declaration, not by verifying the actual order of every alignment record.
+- Alignment detection is limited to the configured number of inspected records. The record limits do not necessarily limit the work performed by other parallel tools.
+- The current implementation requires `@SQ` entries and human reference detection even for BAMs without detected primary mapped alignments. Valid unaligned BAMs without reference information may therefore be rejected.
+- CRAM M5 tags are checked for presence, not independently verified against reference sequences.
+- VCF metadata comparison assumes a simple comma-separated CSV and does not support complex CSV quoting. VCF validation is limited to the configured prefix.
+- BCF, externally gzip-compressed BAM (`.bam.gz`) and externally gzip-compressed CRAM (`.cram.gz`) are not supported.
+
+An `[OK]` result does not guarantee that the entire file is error-free.
